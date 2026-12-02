@@ -44,7 +44,7 @@ struct XE {
  static bool dsiSharedWriterStopped(void*,unsigned){return false;}
  static void adlnWMSetup(OSObject*,OSObject*,bool);
 }state,*callbackXE=&state;
-uint64_t adjust(void*,void*,void*,bool cursor,void*){assert(cursor);return 135255000;}
+uint64_t adjust(void*,void*,void*,bool cursor,void*){return cursor ? 135255000 : 952508320;}
 template<class T>void put(void *p,unsigned off,T v){memcpy((uint8_t*)p+off,&v,sizeof(v));}
 // PRODUCTION_SETUP
 alignas(16) static uint8_t ctl[0x1c20],fb[0x4b90],path[0x3730],plane[0x1c8];
@@ -84,5 +84,20 @@ int main(){
  }
  Map map;setup(map,0,0x10000027,256);display13FBPower.dbuf.pipe[0].cursor={0,0};
  XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,true);assert(display13FBPower.watermarkFaulted);
- assert(!locks);puts("production cursor WM: 27 size transitions, post-apply mismatch and invalid input checks passed");
+ // Set up a downscaled primary using the boot trace's plane and CRTC inputs.
+ setup(map,0,0,64);
+ put(path,0x13A,uint16_t(2719));
+ put(plane,0x10C,0x03FF0028U);
+ put(plane,0x11C,(2099U<<16)|3359);
+ const auto before=map.r;
+ XE::adlnWMSetup((OSObject*)plane,(OSObject*)path,false);
+ const auto &scaled=display13FBPower.pipe[0].wm[0];
+ assert(!display13FBPower.watermarkFaulted && scaled.status==Display13WM::Status::Complete);
+ assert(scaled.width==3360 && scaled.height==2100 && scaled.htotal==2720 && scaled.pixelHz==952508320);
+ // A line has ceil(3360 * 4 * 4 / 512) + 1 blocks per four-line tile;
+ // WM0 adds one more block and enables four scanlines.
+ assert(scaled.normal[0].encoded()==0x8001006B);
+ assert(Display13FBMemory::field<uint32_t>(plane,0x15C)==scaled.normal[0].encoded());
+ assert(map.r==before && !locks);
+ puts("production WM: scaled primary and 27 cursor size transitions passed");
 }

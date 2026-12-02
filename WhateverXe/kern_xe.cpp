@@ -10147,8 +10147,9 @@ void XE::wrapDisplay13CursorWMEnable(OSObject *plane,bool arm) {adlnWMEnable(pla
 
 // Caller holds the native framebuffer recursive mutex, then display owner
 // lock. This checks actual registers/frame/live surfaces at the CURRENT Hz;
-// targetHz only checks that the unchanged WM plan fits the requested clock.
-Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_t targetHz) {
+// targetHz checks that the WM plan fits the requested clock. Only the owner
+// of a just-flushed WM transaction can synchronize the pipe's line time.
+Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_t targetHz,bool updateLineTime) {
 	auto &c=display13FBPower;Display13WM::Latch result;
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
 	if(!fb || pipe>=3 || fb->getMetaClass()->getClassSize()<0x4B90 || !c.map)return result;
@@ -10173,23 +10174,33 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		(cursor && (c.pipe[pipe].wmProgram[1].status!=Display13WM::Status::Complete || c.pipe[pipe].wm0Only[0]!=c.pipe[pipe].wm0Only[1])))return result;
 	struct IO {
 		IOMemoryMap *map;
+		void *access;
+		mach_vm_address_t writer;
 		bool readable(uint32_t reg) const {return map && map->getLength()==0x1000000 && map->getVirtualAddress() && !(reg&3) && reg<=0xFFFFFC;}
 		uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg);}
+		void write(uint32_t reg,uint32_t value) {reinterpret_cast<void (*)(void *,uint64_t,uint32_t)>(writer)(access,reg,value);}
 		uint64_t nativeClockHz() {Display13FBClockIO clockIO {map};return Display13Clock::read(clockIO,display13ClockVariant()).nativeHz();}
 		uint64_t nowUs() {uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns/1000;}
 		void delayUs(unsigned us) {IOSleep(us/1000);}
-	} io {c.map};
+	} io {c.map,c.access,callbackXE->adlnWMWrite32};
 	auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
 	const auto pipePixel=adjust(c.controller,fb,path,true,nullptr);
+	// The donor uses the unscaled timing clock cached by setupClocks here,
+	// then multiplies it by the downscale ratio for watermark calculations.
+	const auto outputPixel=Display13FBMemory::field<uint64_t>(path,0x118);
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}
 	const Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
-		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
+		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders,outputPixel
 	};
 	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
+	if(updateLineTime && pipePixel>outputPixel && adlnWriterMappingBound() &&
+		Display13FBMemory::field<uint32_t>(c.access,0x60)==0x1000000 &&
+		Display13FBMemory::field<uintptr_t>(Display13FBMemory::field<void *>(c.access,0),0x130)==callbackXE->adlnWMWrite32)
+		Display13WM::syncScaledPipeLineTime(io,*expected.primary,pipePixel,outputPixel,pipe,c.transcoders);
 	return Display13WM::latch(io,expected);
 }
 
@@ -10374,7 +10385,7 @@ void XE::display13WMArmUpdate(IOService *fb) {
 	const auto pending=c.pipe[pipe].wmPending,old=c.dbuf.unretired;
 	Display13FBClockIO clockIO {c.map};const auto actualHz=Display13Clock::read(clockIO,display13ClockVariant()).nativeHz();
 	trigger[9]=path ? Display13FBMemory::field<uint32_t>(path,0x35F0) : UINT32_MAX;
-	if(intent.valid && !trigger[9])result=adlnVerifyWMLatch(fb,actualHz,actualHz);
+	if(intent.valid && !trigger[9])result=adlnVerifyWMLatch(fb,actualHz,actualHz,true);
 	else result.status=Display13WM::Status::Conflict;
 	if(result.status==Display13WM::Status::Complete) {
 		Display13FBDBUFIO readout {c.map};

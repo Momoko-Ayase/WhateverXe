@@ -5,8 +5,8 @@
 #include <stdint.h>
 namespace XELP {
 struct PanelPWM {
- uint32_t period {},polarity {};
- bool valid() const {return period && period!=~0U;}
+ uint32_t period {},polarity {},minimumDuty {};
+ bool valid() const {return period && period!=~0U && minimumDuty<=period;}
  static PanelPWM select(uint32_t period,uint32_t control,uint32_t strap,uint32_t hz,bool activeLow) {
   if(period==~0U || control==~0U)return {};
   if(period)return {period,control&(1U<<29)};
@@ -16,8 +16,11 @@ struct PanelPWM {
  }
  bool duty(uint32_t brightness,uint32_t &value) const {
   if(!valid() || brightness>65535)return false;
-  // The donor's 32-bit multiply overflows for ordinary low-frequency panels.
-  value=uint32_t(uint64_t(period)*brightness/65535);return true;
+  // Map the full brightness range to the usable duty range, including its low end.
+  // Use 64-bit arithmetic for ordinary low-frequency panels.
+  const auto span=period-minimumDuty;
+  value=minimumDuty+uint32_t(uint64_t(span)*brightness/65535);
+  return true;
  }
 };
 }

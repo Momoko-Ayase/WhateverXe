@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <map>
 #include "kern_display13_firmware.hpp"
+#include "firmware_panel_fixture.hpp"
 struct IOMemoryMap {
  std::vector<uint32_t> memory=std::vector<uint32_t>(0x400000);
  uintptr_t getVirtualAddress(){return reinterpret_cast<uintptr_t>(memory.data());}
@@ -220,6 +221,32 @@ int main(int argc,char **argv) {
   assert(!XE::display13PanelBrightness(cold.ctl,32768));cold.balanced();
   assert(cold.map.at(0xC8258)==uint64_t(120000)*32768/65535);
   assert(!auxCalls && sink==previousSink); // existing PWM never contacts an AUX sink
+ }
+ // Decode the EDID-selected profile's VBT minimum through the actual PWM writer.
+ // 15/255 of a 120000-clock period needs 7059 clocks. PPS off is a separate action.
+ {
+  PanelFixture::Input input(false,false,273);
+  const auto bl=input.backlight;
+  input.vbt[bl+1+6*9+3]=6;
+  PanelFixture::w16(input.vbt,bl+129+4*9,255);
+  PanelFixture::w16(input.vbt,bl+193+4*9,15);
+  input.vbt[bl+257+9]=8;
+  input.finish();
+  Fixture minimum;
+  minimum.xe.firmwarePorts=XELP::VBT::parse(input.vbt.data(),input.vbt.size(),minimum.xe.xeProfile.family,
+      XELP::VBT::panelEDID(input.op.data(),input.op.size()));
+  assert(minimum.xe.firmwarePorts.panel.type==9);
+  assert(!XE::wrapDisplay13PanelPower(minimum.ctl,2));
+  // Several inputs below the former clamp threshold must yield distinct duties.
+  for(const auto sample: {std::pair{0U,7059U},std::pair{1U,7060U},std::pair{655U,8187U},
+                          std::pair{32768U,63530U},std::pair{65535U,120000U}}) {
+   assert(!XE::display13PanelBrightness(minimum.ctl,sample.first));
+   assert(minimum.map.at(0xC8258)==sample.second);
+   minimum.balanced();
+  }
+  assert(!XE::wrapDisplay13PanelPower(minimum.ctl,0));
+  assert(!minimum.map.at(0xC7200));
+  minimum.balanced();
  }
  Fixture f;assert(XE::display13PanelCapture(f.ctl));
  assert(Display13FBMemory::field<unsigned>(f.ctl,0xE60)==120000);f.balanced();

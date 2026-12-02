@@ -106,9 +106,10 @@ struct Plan {
 };
 // Linear 32bpp RGB8888 or RGB2101010. The +1 block in blocks-per-line and method1, one-line
 // minimum, 10% DDB margin and strict allocation inequality are all required.
+// The fetched plane width is independent of output htotal when downscaling.
 inline Level linearLevel(uint32_t width,uint32_t htotal,uint64_t pixelHz,uint32_t latencyUs,uint32_t allocation) {
     Level l;
-    if(!latencyUs || !width || width>16384 || htotal<width || htotal>16384 ||
+    if(!latencyUs || !width || width>16384 || !htotal || htotal>16384 ||
        !pixelHz || pixelHz>2000000000ULL || latencyUs>65793 || !allocation || allocation>4096)return l;
     const auto bpl=ceilDiv(uint64_t(width)*4,512)+1;
     const auto lineTime=ceilDiv(uint64_t(htotal)*1000000,pixelHz);
@@ -164,7 +165,7 @@ inline bool cursorMatches(uint32_t control,uint32_t width,bool allowDisabled=fal
 }
 inline Level yTiledLevel(uint32_t width,uint32_t htotal,uint64_t pixelHz,uint32_t latencyUs,uint32_t allocation) {
     Level l;
-    if(!latencyUs || !width || width>16384 || htotal<width || htotal>16384 ||
+    if(!latencyUs || !width || width>16384 || !htotal || htotal>16384 ||
        !pixelHz || pixelHz>2000000000ULL || latencyUs>65793 || !allocation || allocation>4096)return l;
     const auto tileBlocks=ceilDiv(uint64_t(width)*4*4,512)+1;
     const auto bpl=tileBlocks*65536/4;
@@ -235,6 +236,26 @@ template<class IO> Program program(IO &io,const Plan &p,bool cursor,bool wm0Only
     }
     r.status=Status::Complete;return r;
 }
+// Native plane-only updates can leave the pipe register at the unscaled
+// line time after pipe WM setup has computed the downscaled value. Update
+// that specific previous value before verifying the primary WM commit.
+// The caller owns the pipe and provides its qualified native register writer.
+template<class IO> void syncScaledPipeLineTime(IO &io,const Plan &primary,uint64_t pipePixelHz,
+                                               uint64_t outputPixelHz,unsigned pipe,
+                                               const Display13Transcoder::Bindings &bindings) {
+    if(pipe>=3 || !bindings.valid() || bindings.dsi(pipe) || !outputPixelHz || pipePixelHz<=outputPixelHz)return;
+    const auto reg=0x45270+4*pipe;
+    const auto timing=bindings.timing(pipe);
+    const auto planeSize=0x70190+0x1000*pipe;
+    if(!primary.width || primary.width>8192 || !primary.height || primary.height>8192 ||
+       !io.readable(timing) || !io.readable(reg) || !io.readable(planeSize))return;
+    const auto ht=io.read(timing);
+    if(ht==UINT32_MAX || ((ht>>16)&0x3FFF)+1!=primary.htotal || (ht&0x3FFF)+1>primary.htotal ||
+       io.read(planeSize)!=(((primary.height-1)<<16)|(primary.width-1)))return;
+    const auto unscaled=pipeLineTime(primary.htotal,outputPixelHz);
+    const auto scaled=pipeLineTime(primary.htotal,pipePixelHz);
+    if(scaled && unscaled>scaled && io.read(reg)==unscaled)io.write(reg,scaled);
+}
 struct Snapshot {
     const Plan *primary {},*cursor {};
     uint32_t primaryDDB {},cursorDDB {},primarySurface {},cursorSurface {},ipc {};
@@ -244,6 +265,7 @@ struct Snapshot {
     uint64_t pipePixelHz {};
     unsigned pipeIndex {}; // Display pipe, not physical HDMI DDI or framebuffer index.
     Display13Transcoder::Bindings transcoders;
+    uint64_t outputPixelHz {}; // Unscaled timing clock for VBlank cadence.
 };
 // FlushTriggerPackets writes these native packets in append order. A flip
 // queued after WM enable may supersede the surface sampled at enable time.
@@ -284,14 +306,15 @@ inline TriggerSurfaces triggerSurfaces(const TriggerPacket *packets,uint32_t cou
     r.valid=true;return r;
 }
 // These linear RGB/cursor WM and PIPE_WM_LINETIME equations do not consume
-// CDCLK. An unchanged hardware-verified plan is valid at another clock when
-// every consumer still fits its bandwidth. A clock request alone is no proof.
+// CDCLK. Linux v6.12 intel_pixel_rate_to_cdclk and icl_plane_min_cdclk
+// require ceil(pixel rate / 2) CDCLK for Display13; nativeHz is 2*CDCLK.
+// An unchanged verified plan must still fit each consumer at the new clock.
 inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
     return s.primary && s.primary->status==Status::Complete && nativeHz &&
-        s.primary->pixelHz && s.primary->pixelHz<=nativeHz/2 && s.pipePixelHz &&
-        s.pipePixelHz<=nativeHz/2 && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
+        s.primary->pixelHz && s.primary->pixelHz<=nativeHz && s.pipePixelHz &&
+        s.pipePixelHz<=nativeHz && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
         (!s.cursorActive || (s.cursor && s.cursor->status==Status::Complete &&
-            s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
+            s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz));
 }
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
@@ -338,8 +361,13 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
     if(!Display13FBIRQ::powered(wells,s.pipeIndex)) {r.status=Status::Power;return r;}
     const auto ht=io.read(timing),vt=io.read(timing+0xC);
     const auto htotal=((ht>>16)&0x3FFF)+1,vtotal=((vt>>16)&0x3FFF)+1;
-    if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=s.primary->htotal || !s.primary->height || s.primary->height>8192 || vtotal<s.primary->height || !s.primary->pixelHz) {r.status=Status::Input;return r;}
-    const auto period=ceilDiv(uint64_t(htotal)*vtotal*1000000,s.pipePixelHz);
+    const auto hactive=(ht&0x3FFF)+1,vactive=(vt&0x3FFF)+1;
+    // Validate the transcoder timing and the fetched plane in their own
+    // coordinate spaces. The plane's programmed size is checked below.
+    if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=s.primary->htotal || hactive>htotal || vactive>vtotal ||
+       !s.primary->width || s.primary->width>8192 || !s.primary->height || s.primary->height>8192 ||
+       !s.outputPixelHz || s.outputPixelHz>s.pipePixelHz) {r.status=Status::Input;return r;}
+    const auto period=ceilDiv(uint64_t(htotal)*vtotal*1000000,s.outputPixelHz);
     if(period<1000 || period>100000) {r.status=Status::Input;return r;}
     r.budgetUs=static_cast<uint32_t>(3*period+1000);
     r.frameBefore=io.read(0x70040+bank);

@@ -36,6 +36,7 @@ struct Ports {
         // BDB 43 is optional and independent of the signal-policy facts.
         bool backlightValid {},pwmPresent {},activeLowPWM {};
         uint32_t backlightType {},controller {},pwmHz {};
+        uint8_t pwmMinimum {}; // PWM duty coefficient, out of 255.
     } panel;
     Port port[PortCount];
     bool valid() const {return status==Status::Valid;}
@@ -195,8 +196,23 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
             p.pwmHz=u16(entry+1);
             p.backlightType=backlight[113+type]&15;
             p.controller=backlight[113+type]>>4;p.backlightValid=true;
+            if(p.pwmPresent) {
+                unsigned minimum=0;
+                if(ports.version<234)minimum=entry[3];
+                else if(backlightSize>=(ports.version<236?257U:273U)) {
+                    const auto precision=ports.version<236 ?
+                        (u16(backlight+129+4*type)>255?16U:8U) : backlight[257+type];
+                    const auto level=u16(backlight+193+4*type);
+                    if(precision==8)minimum=level;
+                    if(precision==16)minimum=level/255;
+                }
+                // i915 caps the PWM floor at about 25% to bound bogus VBT values.
+                if(minimum<=255)p.pwmMinimum=minimum>64?64:minimum;
+            }
         }
         if(found && !samePanelFacts(ports.panel,p)){ports.panel={};return;}
+        // Optional brightness metadata cannot invalidate an otherwise equivalent panel.
+        if(found && ports.panel.pwmMinimum!=p.pwmMinimum)p.pwmMinimum=0;
         ports.panel=p;found=true;++count;
     }
     if(count>1)ports.panel.type=UINT32_MAX;

@@ -27,8 +27,9 @@ struct State {
   const bool useAux=XELP::PanelPower::auxBacklight(panel);
   const auto on=io.read(0xC7208),off=io.read(0xC720C),control=io.read(0xC7204);
   const auto period=panel.pwmPresent?io.read(0xC8254):0,polarity=panel.pwmPresent?io.read(0xC8250):0;
-  const auto selected=XELP::PanelPWM::select(period,polarity,period || !panel.pwmPresent?0:io.read(0xC2014),panel.pwmHz,panel.activeLowPWM);
+  auto selected=XELP::PanelPWM::select(period,polarity,period || !panel.pwmPresent?0:io.read(0xC2014),panel.pwmHz,panel.activeLowPWM);
   if(on==~0U || off==~0U || control==~0U || (!useAux && !selected.valid()))return false;
+  if(selected.valid())selected.minimumDuty=uint32_t((uint64_t(selected.period)*panel.pwmMinimum+254)/255);
   bios[0]=on;bios[1]=off;bios[2]=control;pwm=panel.pwmPresent?selected:XELP::PanelPWM{};aux=useAux;captured=true;return true;
  }
 };

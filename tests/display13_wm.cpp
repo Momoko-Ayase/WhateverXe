@@ -86,7 +86,7 @@ struct LatchIO : DisplayIO {
         }
     }
     Snapshot snapshot(const Plan &p,const Plan *c=nullptr,bool only=false) {
-        return {&p,c,regs[0x7027C+pipeIndex*0x1000],regs[0x7017C+pipeIndex*0x1000],surface,cursorSurface,8,clock,only,c!=nullptr,pipeLineTime(p.htotal,p.pixelHz),p.pixelHz,pipeIndex};
+        return {&p,c,regs[0x7027C+pipeIndex*0x1000],regs[0x7017C+pipeIndex*0x1000],surface,cursorSurface,8,clock,only,c!=nullptr,pipeLineTime(p.htotal,p.pixelHz),p.pixelHz,pipeIndex,{},p.pixelHz};
     }
 };
 int main() {
@@ -251,6 +251,57 @@ int main() {
     DisplayIO failedWrite(false);failedWrite.drop=0x70258;
     assert(program(failedWrite,p,false,false).status==Status::Readback && failedWrite.writes.size()==8);
     DisplayIO noSAGV(false);assert(program(noSAGV,tight,false,false).status==Status::SAGV && noSAGV.writes.empty());
+    // A 2560x1600 eDP mode can fetch a 3360x2100 plane. WM uses the
+    // fetched width and scaled rate; frame progress uses output timings.
+    for(bool tiled:{false,true}) {
+        const auto scaled=plan(3360,2720,952508320,984,latency,false,tiled,2100);
+        assert(scaled.status==Status::Complete && scaled.sagv.enable);
+        LatchIO io(scaled);
+        io.clock=1305600000;
+        io.regs[0x70180]=tiled ? 0x94001008 : 0x94000008;
+        io.regs[0x70190]=(2099U<<16)|3359;
+        io.regs[0x60000]=(2719U<<16)|2559;
+        io.regs[0x6000C]=(1693U<<16)|1599;
+        auto expected=io.snapshot(scaled);
+        expected.outputPixelHz=552930000;
+        io.regs[0x45270]=40; // Captured on the first patched boot.
+        const auto stale=latch(io,expected);
+        assert(stale.status==Status::Readback && stale.lastReg==0x45270 &&
+               stale.expected==23 && stale.observed==40 && io.writes.empty());
+        syncScaledPipeLineTime(io,scaled,expected.pipePixelHz,expected.outputPixelHz,0,{});
+        assert(io.writes==std::vector<uint32_t>{0x45270} && io.regs[0x45270]==23);
+        io.writes.clear();
+        syncScaledPipeLineTime(io,scaled,expected.pipePixelHz,expected.outputPixelHz,0,{});
+        const auto proof=latch(io,expected);
+        assert(proof.status==Status::Complete && proof.frameAfter!=proof.frameBefore && io.writes.empty());
+        assert(proof.budgetUs==26002); // Three 120 Hz frame intervals plus 1 ms.
+        io.regs[0x45270]=39;
+        syncScaledPipeLineTime(io,scaled,expected.pipePixelHz,expected.outputPixelHz,0,{});
+        assert(io.writes.empty() && latch(io,expected).status==Status::Readback);
+        io.regs[0x45270]=40;
+        io.regs[0x60000]=(2499U<<16)|1999;
+        syncScaledPipeLineTime(io,scaled,expected.pipePixelHz,expected.outputPixelHz,0,{});
+        assert(io.writes.empty() && io.regs[0x45270]==40);
+        io.regs[0x60000]=(2719U<<16)|2559;
+        io.drop=0x45270;
+        syncScaledPipeLineTime(io,scaled,expected.pipePixelHz,expected.outputPixelHz,0,{});
+        assert(io.writes==std::vector<uint32_t>{0x45270} && latch(io,expected).status==Status::Readback);
+        io.drop=0;
+        io.regs[0x45270]=23;
+        expected.outputPixelHz=0;
+        assert(latch(io,expected).status==Status::Input);
+        expected.outputPixelHz=552930000;
+        io.regs[0x60000]=(2719U<<16)|2720;
+        assert(latch(io,expected).status==Status::Input);
+        io.regs[0x60000]=(2719U<<16)|2559;
+        io.regs[0x6000C]=(1693U<<16)|1694;
+        assert(latch(io,expected).status==Status::Input);
+        io.regs[0x6000C]=(1693U<<16)|1599;
+        io.regs[0x70190]^=1;
+        assert(latch(io,expected).status==Status::Readback);
+    }
+    assert(!linearLevel(3360,0,952508320,3,984).enable);
+    assert(!yTiledLevel(3360,0,952508320,3,984).enable);
     for(unsigned pipe=0;pipe<3;++pipe)for(unsigned height:{720U,1080U,1200U,1440U,2160U}) {
         auto variable=p;variable.height=height;LatchIO io(variable);io.moveToPipe(pipe);
         const auto bank=0x1000*pipe;
@@ -312,13 +363,13 @@ int main() {
     LatchIO invalidLive(p);invalidLive.oldSurface=true;invalidLive.regs[0x701AC]=UINT32_MAX;
     assert(latch(invalidLive,invalidLive.snapshot(p)).status==Status::Readback);
     auto clockPlan=committed.snapshot(p);
-    assert(clockFits(clockPlan,1305600000) && clockFits(clockPlan,297000000));
-    assert(!clockFits(clockPlan,296999999));
+    assert(clockFits(clockPlan,1305600000) && clockFits(clockPlan,148500000));
+    assert(!clockFits(clockPlan,148499999));
     auto fasterCursor=cursor;fasterCursor.pixelHz=200000000;
     auto cursorClockPlan=committed.snapshot(p,&fasterCursor);
-    assert(clockFits(cursorClockPlan,400000000) && !clockFits(cursorClockPlan,399999999));
+    assert(clockFits(cursorClockPlan,200000000) && !clockFits(cursorClockPlan,199999999));
     clockPlan.pipePixelHz=200000000;clockPlan.pipeLineTime=pipeLineTime(p.htotal,clockPlan.pipePixelHz);
-    assert(!clockFits(clockPlan,384000000));
+    assert(clockFits(clockPlan,200000000) && !clockFits(clockPlan,199999999));
     LatchIO afterCrawl(p);afterCrawl.clock=1305600000;
     assert(latch(afterCrawl,afterCrawl.snapshot(p)).status==Status::Complete && afterCrawl.writes.empty());
     LatchIO sameFrame(p);sameFrame.frozen=true;
@@ -469,7 +520,7 @@ int main() {
     assert(!linearLevel(1920,2200,148500000,5000,4096).enable);
     assert(linearLevel(64,100,10000000,3,100).blocks==3); // Both byte counts below one block select method2.
     assert(!linearLevel(0,2200,148500000,3,2008).enable);
-    assert(!linearLevel(1920,1900,148500000,3,2008).enable);
+    assert(linearLevel(1920,1900,148500000,3,2008).enable); // Source width can exceed output htotal.
     assert(!linearLevel(1920,2200,0,3,2008).enable);
     // All supported arithmetic remains bounded even at maximum PCODE block time.
     assert(!linearLevel(16384,16384,2000000000ULL,65793,4096).enable);

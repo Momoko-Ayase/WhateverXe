@@ -42,7 +42,7 @@ struct Fixture {
   assert(plan.status==Display13WM::Status::Complete);
   snapshot.primary=&plan;snapshot.primaryDDB=0x07FF0000;snapshot.primarySurface=next.surface;
   snapshot.nativeClockHz=io.clock;snapshot.pipeLineTime=Display13WM::pipeLineTime(1126,135255000);
-  snapshot.pipePixelHz=135255000;snapshot.transcoders.dsi0Pipe=0;
+  snapshot.pipePixelHz=135255000;snapshot.transcoders.dsi0Pipe=0;snapshot.outputPixelHz=135255000;
   io.regs[0x42084]=1U<<30;io.regs[0x6001C]=0x0437077F;io.regs[0x6B010]=link.vtotal;
   io.regs[0x7027C]=snapshot.primaryDDB;io.regs[0x70040]=100;
   uint32_t values[7];Surface::values(current,values);
