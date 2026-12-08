@@ -16110,9 +16110,10 @@ static TGLFatalLogStorage tglFatalLogStorage;
 static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *failedStreamer=nullptr);
 
 namespace {
-// r90 opt-in intake integration. The native scheduler owns serialization and
-// context lifetimes. This code neither manufactures completion nor rewrites
-// native bank bookkeeping. Unimplemented semantic cases remain explicit errors.
+// r90 intake integration, installed with -disablegfxfirmware. The native
+// scheduler owns serialization and context lifetimes. This code neither
+// manufactures completion nor rewrites native bank bookkeeping. Unimplemented
+// semantic cases remain explicit errors.
 using TGLCSBMethod = void (*)(void *,const TGLCSB::LegacyEntry *);
 using TGLCSBForceWake = void (*)(void *,bool,unsigned);
 TGLCSBMethod tglCSBMethods[4] {};

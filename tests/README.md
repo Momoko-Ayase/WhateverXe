@@ -161,6 +161,21 @@ This CPU check does not execute the donor's callback bodies, Lilu installation,
 IOAccel locking, GPU execution or stamp retirement. The exact donor guards and
 an observed live recovery are required at those boundaries.
 
+`tgl_csb_intake` executes the production CSB12 wrapper, intake state, IO and
+handler selection on captured TGL CSB sequences. TGL PRM vol.8 cases 7–9
+distinguish lite restore from element switch only by switch-to-new-queue; an
+element switch may leave and enter the same context ID. The exact donor's
+`evalWaitQueue` can pair two items of one context in one execlist, and Linux
+v6.12 `gen12_csb_parse` completes the active port for any valid-away entry
+without a new queue. Captured RCS ID5/ID7 completions and an engine-2 signal
+semaphore wait must reach native ElementSwitch, retire or retain only the first
+element and keep the second active. A single active element still fails before
+native dispatch; preempt, reserved, polling-wait and unretained-wait variants
+remain rejected without a handler call. Mutants that reject or lite-restore the
+same-context case, drop the second-element guard or dispatch an unretained wait
+must fail. Native handlers are bank models from donor 3C03C/3C1CC/3C5D8/3C854;
+donor execution, forcewake, GPU completion and interrupt timing are not tested.
+
 `tgl_reset_poll_native` executes the production installer, naked bridge and
 bounded full-width GDRST helper inside the fixed TGL reset body. It preserves
 native scratch writes, forcewake release and context-replay/false exits, checks

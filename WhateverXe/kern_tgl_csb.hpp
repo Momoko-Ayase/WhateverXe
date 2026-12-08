@@ -1,4 +1,4 @@
-// Tiger Lake host-scheduler CSB intake. Opt-in donor hooks use -tglcsb12.
+// Tiger Lake host-scheduler CSB intake, installed with -disablegfxfirmware.
 // Contract: Intel TGL PRM vol.8 / vol.2c and Linux v6.12 execlists CSB handling.
 #ifndef kern_tgl_csb_hpp
 #define kern_tgl_csb_hpp
@@ -49,6 +49,11 @@ struct Event {
 // immutable raw sample only. It DOES NOT retire work, alter pending queues,
 // normalize identities, or select a legacy handler. In particular preempt to
 // idle must not be turned into new-queue promotion or inferred completion.
+// Switch-to-new-queue alone separates lite restore (case7) from an element
+// switch (cases8/9). Both elements of one execlist may use one context: the
+// exact donor's evalWaitQueue pairs two retained items of one context (3B8FC).
+// Linux gen12_csb_parse likewise completes the active port for every
+// valid-away entry without switch-to-new-queue, independent of context IDs.
 inline Event classify(uint64_t raw) {
 	const auto lo = static_cast<uint32_t>(raw);
 	const auto hi = static_cast<uint32_t>(raw >> 32);
@@ -78,10 +83,8 @@ inline Event classify(uint64_t raw) {
 			if (!event.detail) event.kind = Kind::ActiveToIdleComplete;
 			else if (event.detail <= 4) event.kind = Kind::ActiveToIdleWait;
 			else if (event.detail == 5) event.kind = Kind::ActiveToIdlePreempt;
-		} else if (!(event.away == event.to)) {
-			if (!event.detail) event.kind = Kind::ElementComplete;
-			else if (event.detail <= 4) event.kind = Kind::ElementWait;
-		}
+		} else if (!event.detail) event.kind = Kind::ElementComplete;
+		else if (event.detail <= 4) event.kind = Kind::ElementWait;
 	}
 	return event;
 }

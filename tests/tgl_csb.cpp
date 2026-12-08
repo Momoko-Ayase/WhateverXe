@@ -100,14 +100,28 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 0, 1);
 	check(2, 2, false, 0, Kind::ElementComplete, 0, 1);
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
-	// Captured r82 event3: keep an explicit invalid classification. No bypass.
-	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
+	// Without switch-to-new-queue, an identical away/to identity is still a
+	// PRM8/9 element switch: one execlist can hold two elements of one context.
+	// It is never a lite restore, which PRM7 defines only with a new queue.
+	for (unsigned counter : {0U, 63U}) {
+		check(0xAB, 0xAB, false, 0, Kind::ElementComplete, counter, counter);
+		for (unsigned detail = 1; detail <= 4; ++detail)
+			check(0xAB, 0xAB, false, detail, Kind::ElementWait, counter, counter);
+	}
+	// Captured TGL RCS (IDs 5, 7) and engine2 (ID11, signal semaphore) events.
+	for (uint64_t raw : {0x0002800000028000ULL, 0x0003800000038000ULL})
+		assert(handlerFor(classify(raw)) == Handler::ElementSwitch);
+	assert(classify(0x000580040005801CULL).kind == Kind::ElementWait);
+	assert(handlerFor(classify(0x000580040005801CULL)) == Handler::ElementSwitch);
+	assert(classify(0x0001000000010000ULL).kind == Kind::ElementComplete); // r82 event3
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
+		check(1, 1, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);
 	}
 	check(idle, 1, false, 0, Kind::Invalid);
 	check(1, 2, false, 5, Kind::Invalid);
+	check(1, 1, false, 5, Kind::Invalid); // no PRM element-switch preempt case
 	assert(classify(Sentinel).kind == Kind::Invalid);
 	// Payload metadata survives classification, even when a handler ignores it.
 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
@@ -137,27 +151,48 @@ int main(int argc, char **argv) {
 	}
 	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
 	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
-	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::Invalid);
+	assert(handlerFor(classify(0x0001000500010000ULL)) == Handler::Invalid);
 	for (unsigned detail = 1; detail <= 4; ++detail) {
 		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
 			== Handler::IncompleteElementSwitch);
+		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x8000))
+			== Handler::IncompleteElementSwitch);
 	}
-	// Feed the historical sequence through intake and classification together.
-	// Event3's unexplained same-submission transition must not be skipped or
-	// promoted into a made-up lite restore; event4 remains undispatched.
+	// Feed the r82 historical sequence through intake and classification.
+	// Event3 is an element switch between two elements of one context; the
+	// complete batch, including the following active-to-idle, is dispatched once.
 	{
 		State state; IO io; fresh(state, io); io.tail = 4;
 		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
 			0x03FF800000010001ULL, 0x0001000000010000ULL, 0x0001000003FF8000ULL};
+		const Kind kinds[] {Kind::IdleToActive, Kind::ActiveToIdleComplete,
+			Kind::IdleToActive, Kind::ElementComplete, Kind::ActiveToIdleComplete};
 		for (unsigned i = 0; i < 5; ++i) io.slots[i] = sequence[i];
+		std::vector<Kind> seen;
+		auto accept = [&](const Sample &sample) {
+			const auto kind = classify(sample.raw).kind;
+			if (kind == Kind::Invalid) return false;
+			seen.push_back(kind); return true;
+		};
+		assert(drain(state, io, accept) == Error::None && state.head == 4);
+		assert(seen == std::vector<Kind>(kinds, kinds + 5));
+		for (unsigned i = 0; i < 5; ++i) assert(io.slots[i] == Sentinel);
+		assert(drain(state, io, accept) == Error::None && seen.size() == 5);
+	}
+	// An unclassifiable entry still stops intake before later entries dispatch.
+	{
+		State state; IO io; fresh(state, io); io.tail = 2;
+		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0001000500010000ULL,
+			0x0001000003FF8000ULL};
+		for (unsigned i = 0; i < 3; ++i) io.slots[i] = sequence[i];
 		unsigned accepted = 0, rejected = 0;
 		auto accept = [&](const Sample &sample) {
 			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
 			++accepted; return true;
 		};
 		assert(drain(state, io, accept) == Error::Rejected);
-		assert(accepted == 3 && rejected == 1 && state.head == 3);
-		assert(io.slots[4] == sequence[4]);
+		assert(accepted == 1 && rejected == 1 && state.head == 1);
+		assert(io.slots[2] == sequence[2]);
 		assert(drain(state, io, accept) == Error::Rejected && rejected == 1);
 	}
 	// Independent expected modular order for every valid head/tail combination.
@@ -253,5 +288,5 @@ int main(int argc, char **argv) {
 		State state; IO io; Consumer accept {io};
 		assert(drain(state, io, accept) == Error::NotInitialized && io.tailReads == 0);
 	}
-	puts("CSB intake and PRM event classification passed, including r82 rejection without replay");
+	puts("CSB intake and PRM event classification passed, including same-context element switches and invalid-entry rejection without replay");
 }
