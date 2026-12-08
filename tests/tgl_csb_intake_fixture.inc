@@ -1,0 +1,193 @@
+// Executes the production CSB12 wrapper (tests/tgl_csb_intake.py extracts it).
+// Native handlers are a bank model derived from the exact TGL donor:
+// csbProcessIdleToActive 3C03C, csbProcessPreempted 3C1CC,
+// csbProcessElementSwitch 3C5D8 and csbProcessActiveToIdle 3C854.
+#include "kern_tgl_csb.hpp"
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define arrsize(a) (sizeof(a)/sizeof((a)[0]))
+struct Fatal { std::string reason; };
+static void fixturePanic(const char *format,...) {
+	char text[512];va_list args;va_start(args,format);vsnprintf(text,sizeof(text),format,args);va_end(args);
+	throw Fatal{text};
+}
+#define PANIC(module,...) fixturePanic(__VA_ARGS__)
+static uint64_t ticks;
+static void clock_get_uptime(uint64_t *value) {*value=++ticks;}
+static void absolutetime_to_nanoseconds(uint64_t value,uint64_t *ns) {*ns=value;}
+static void IODelay(unsigned) {}
+static void *current_thread() {return nullptr;}
+struct TGLHostRecord { uint64_t q[128] {}; volatile uint32_t ready {}; };
+static struct {
+	void *owner {};uint64_t barSize {};volatile uint32_t csbs {};TGLHostRecord csb[1024];
+} tglHost;
+static void tglHostClock(uint64_t *q) {*q=++ticks;}
+static void tglHostCSBFatal(const char *reason,const uint32_t *,void * =nullptr) {throw Fatal{reason};}
+struct XE { static void wrapTGLCSBProcess(void *streamer,uint32_t flags); };
+#include "intake_entry.hpp"
+
+namespace {
+alignas(64) uint8_t streamer[0x1D00],owner[0x1300],descriptor[0x80],hwsp[0x1000],bar[0x1000];
+struct Item { uint8_t *context;uint64_t pad,stamp; };
+alignas(16) uint8_t contexts[4][0x100];
+Item items[8];
+std::vector<unsigned> calls;
+std::vector<const Item *> retired,waited;
+
+void *&slot(unsigned bank,unsigned index) {return *reinterpret_cast<void **>(streamer+0x30+bank*16+index*8);}
+uint32_t &active() {return *reinterpret_cast<uint32_t *>(streamer+0x50);}
+uint32_t contextID(const void *item) {
+	return *reinterpret_cast<const uint32_t *>(static_cast<const Item *>(item)->context+0x7C);
+}
+// ContextStatusBufferValidate 3C3E6 checks only the active bank's first item.
+void validate(const TGLCSB::LegacyEntry *entry) {
+	auto first=slot(active(),0);
+	assert(first && "native validator: EL-null");
+	assert(contextID(first)==((entry->identity>>5)&0x7FF) && "native validator: context-ID-mismatch");
+}
+void idleToActive(void *,const TGLCSB::LegacyEntry *) {
+	calls.push_back(0);const auto old=active();active()=1-old;slot(old,0)=slot(old,1)=nullptr;
+}
+void preempted(void *,const TGLCSB::LegacyEntry *entry) {
+	calls.push_back(1);validate(entry);
+	auto first=static_cast<const Item *>(slot(active(),0));
+	if (!(entry->flags&0x8000)) (entry->flags&0x10 ? retired : waited).push_back(first);
+	const auto old=active();active()=1-old;slot(old,0)=slot(old,1)=nullptr;
+}
+void elementSwitch(void *,const TGLCSB::LegacyEntry *entry) {
+	calls.push_back(2);validate(entry);
+	auto first=static_cast<const Item *>(slot(active(),0));
+	auto second=slot(active(),1);
+	assert(second && "native ElementSwitch dereferences the second item at 3C612");
+	(entry->flags&0x80 ? waited : retired).push_back(first);
+	slot(active(),0)=second;slot(active(),1)=nullptr;
+}
+void activeToIdle(void *,const TGLCSB::LegacyEntry *entry) {
+	calls.push_back(3);validate(entry);
+	(entry->flags&0x80 ? waited : retired).push_back(static_cast<const Item *>(slot(active(),0)));
+	if (auto second=slot(active(),1)) waited.push_back(static_cast<const Item *>(second));
+	slot(active(),0)=slot(active(),1)=nullptr;
+}
+unsigned wakes;
+void wake(void *object,bool,unsigned domains) {assert(object==owner && domains==7);++wakes;}
+
+void fresh(uint8_t engine,uint32_t ownerFlags) {
+	memset(streamer,0,sizeof(streamer));memset(owner,0,sizeof(owner));memset(descriptor,0,sizeof(descriptor));
+	memset(hwsp,0,sizeof(hwsp));memset(bar,0,sizeof(bar));memset(contexts,0,sizeof(contexts));
+	calls.clear();retired.clear();waited.clear();tglHost.csbs=0;
+	*reinterpret_cast<uint8_t **>(streamer+0x10)=owner;
+	*reinterpret_cast<uint8_t **>(streamer+0x28)=descriptor;
+	*reinterpret_cast<uint8_t **>(streamer+0x68)=hwsp;
+	*reinterpret_cast<uint8_t **>(owner+0x1240)=bar;
+	memcpy(owner+0x1190,&ownerFlags,sizeof(ownerFlags));
+	descriptor[0]=engine;
+	const uint32_t pointer=0x100,entries=0x200,mode=0x300;
+	memcpy(descriptor+0x25,&pointer,4);memcpy(descriptor+0x29,&entries,4);memcpy(descriptor+0x39,&mode,4);
+	tglHost.owner=owner;tglHost.barSize=0x1000000;
+	tglCSBForceWake[0]=tglCSBForceWake[1]=wake;
+	tglCSBMethods[0]=idleToActive;tglCSBMethods[1]=preempted;tglCSBMethods[2]=elementSwitch;tglCSBMethods[3]=activeToIdle;
+	tglCSBInitialize(streamer);
+}
+Item *item(unsigned index,unsigned context,uint32_t id) {
+	*reinterpret_cast<uint32_t *>(contexts[context]+0x7C)=id;
+	items[index]={contexts[context],0,index};return &items[index];
+}
+void pending(Item *first,Item *second=nullptr) {slot(1-active(),0)=first;slot(1-active(),1)=second;}
+// One hardware CSB write and interrupt: publish the entry, then the HWSP tail.
+void publish(uint64_t raw) {
+	const auto next=(*reinterpret_cast<uint32_t *>(streamer+0x1C04)+1)%TGLCSB::Capacity;
+	memcpy(hwsp+0x40+next*8,&raw,8);memcpy(hwsp+0xBC,&next,4);
+	XE::wrapTGLCSBProcess(streamer,0);
+	assert(*reinterpret_cast<uint32_t *>(streamer+0x1C04)==next);
+	uint64_t poisoned;memcpy(&poisoned,hwsp+0x40+next*8,8);assert(poisoned==TGLCSB::Sentinel);
+}
+void event(uint64_t raw) {
+	try {publish(raw);}
+	catch (const Fatal &f) {fprintf(stderr,"unexpected fatal: %s\n",f.reason.c_str());assert(!"valid CSB event reached fatal");}
+}
+std::string fatal(uint64_t raw) {
+	try {publish(raw);} catch (const Fatal &f) {return f.reason;}
+	return {};
+}
+using Calls=std::vector<unsigned>;
+using Items=std::vector<const Item *>;
+}
+
+int main() {
+	// 2026-12-08 RCS: lite restore of ID7 submits two elements of that context;
+	// the first completes and the second continues without a new queue.
+	fresh(0,0);
+	auto a=item(0,0,7),b=item(1,0,7),c=item(2,0,7);
+	pending(a);event(0x03FF800000038001ULL);
+	pending(b,c);event(0x0003800500038001ULL);
+	assert(slot(active(),0)==b && slot(active(),1)==c);
+	event(0x0003800000038000ULL);
+	assert((calls==Calls{0,1,2}) && (retired==Items{b}) && waited.empty());
+	assert(slot(active(),0)==c && !slot(active(),1) && !slot(1-active(),0));
+	event(0x0003800003FF8000ULL);
+	assert((calls==Calls{0,1,2,3}) && (retired==Items{b,c}) && !slot(active(),0));
+	assert(tglHost.csbs==4 && tglHost.csb[2].q[45]==3 && tglHost.csb[2].q[51]==1);
+	puts("PASS 2026-12-08 RCS lite restore then same-context element completion");
+
+	// 2026-12-04/2026-12-07 RCS ID5: two lite restores precede the switch.
+	fresh(0,0);
+	a=item(0,0,5);b=item(1,0,5);c=item(2,0,5);auto d=item(3,0,5),e=item(4,0,5);
+	pending(a);event(0x03FF800000028001ULL);
+	pending(b,c);event(0x0002800500028001ULL);
+	pending(d,e);event(0x0002800500028001ULL);
+	event(0x0002800000028000ULL);
+	assert((calls==Calls{0,1,1,2}) && (retired==Items{d}) && slot(active(),0)==e);
+	puts("PASS ID5 repeated lite restore then same-context element completion");
+
+	// 2026-12-07 21:04 RCS: a different-context element switch (5->7), then
+	// a lite restore and the same-context switch must keep the PRM8 path.
+	fresh(0,0);
+	a=item(0,0,5);b=item(1,1,7);c=item(2,1,7);d=item(3,1,7);
+	pending(a,b);event(0x03FF800000028001ULL);
+	event(0x0002800000038000ULL);
+	assert((retired==Items{a}) && slot(active(),0)==b);
+	pending(c,d);event(0x0003800500038001ULL);
+	event(0x0003800000038000ULL);
+	assert((calls==Calls{0,2,1,2}) && (retired==Items{a,c}) && slot(active(),0)==d);
+	puts("PASS 2026-12-07 RCS mixed and same-context element completion");
+
+	// 2026-12-07 08:14 engine2: same-context element switch on a signal-mode
+	// semaphore wait. The donor keeps the waiter in its native wait queue.
+	fresh(2,0);
+	a=item(0,0,11);b=item(1,0,11);
+	pending(a,b);event(0x03FF800000058019ULL);
+	event(0x000580040005801CULL);
+	assert((calls==Calls{0,2}) && retired.empty() && (waited==Items{a}) && slot(active(),0)==b);
+	puts("PASS 2026-12-07 engine2 same-context semaphore element wait");
+
+	// A single active element cannot perform an element switch. Preserve the
+	// fatal before native dereferences its absent second item.
+	fresh(0,0);
+	a=item(0,0,5);pending(a);event(0x03FF800000028001ULL);
+	assert(fatal(0x0002800000028000ULL)=="ElementSwitch-second-item-null");
+	assert((calls==Calls{0}) && retired.empty() && slot(active(),0)==a);
+	puts("PASS missing second element remains fatal before native dispatch");
+
+	// PRM8/9 define no preempt detail; polling waits and disabled native wait
+	// queues still have no correct handler. None may reach native.
+	struct Rejected { uint64_t raw;uint32_t flags; } rejected[] {
+		{0x0002800500028000ULL,0},     // same ID, no new queue, detail5
+		{0x0002800600028000ULL,0},     // reserved detail
+		{0x0002800400028000ULL,0},     // detail4 polling wait
+		{0x0002800100028000ULL,0},     // detail1 wait
+		{0x0002800400028004ULL,0x8000} // signal wait with native retention disabled
+	};
+	for (const auto &r:rejected) {
+		fresh(0,r.flags);a=item(0,0,5);b=item(1,0,5);pending(a,b);event(0x03FF800000028001ULL);
+		const auto reason=fatal(r.raw);
+		assert(reason.rfind("CSB12-intake e=0 error=4 ",0)==0);
+		assert((calls==Calls{0}) && retired.empty() && waited.empty() && slot(active(),1)==b);
+	}
+	puts("PASS invalid, preempt and unretained wait variants remain rejected");
+}
