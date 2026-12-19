@@ -40,6 +40,9 @@ entry = '\n'.join([
 same_context = '\t\t} else if (!event.detail) event.kind = Kind::ElementComplete;\n'
 second_item = 'if (active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {'
 semaphore = ' return false; // Native dependency retention is disabled; do not lose work.'
+aliased = '} else if (runningContext!=nextContext) {'
+unverified = '   if (!runningContext || !nextContext) {'
+aliased_entry = 'const bool sameSubmission = event.away == event.to && !event.aliased;'
 mutations = {
     # The pre-fix classifier left same-context element switches invalid.
     'same_context_invalid': ('header', same_context,
@@ -49,6 +52,12 @@ mutations = {
         '\t\t} else if (event.away == event.to) event.kind = Kind::LiteRestore;\n' + same_context.replace('\t\t} else if', '\t\telse if')),
     'omit_second_item_guard': ('source', second_item, 'if (false) {'),
     'dispatch_unretained_wait': ('source', semaphore, ' {}'),
+    # The 2026-12-19 hang: an aliased ID was treated as lite restore.
+    'aliased_as_lite_restore': ('source', aliased, '} else if (false) {'),
+    # Reclassifying without clearing the legacy lite-restore flag still drops work.
+    'aliased_keeps_lite_flag': ('header', aliased_entry, 'const bool sameSubmission = event.away == event.to;'),
+    # A missing pending element is not evidence of aliasing.
+    'unverified_as_aliased': ('source', unverified, '   if (false) {'),
 }
 with tempfile.TemporaryDirectory(prefix='wex-tgl-csb-intake-') as directory:
     out = Path(directory)

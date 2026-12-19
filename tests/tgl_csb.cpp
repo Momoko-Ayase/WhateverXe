@@ -123,6 +123,32 @@ static void eventTests() {
 	check(1, 2, false, 5, Kind::Invalid);
 	check(1, 1, false, 5, Kind::Invalid); // no PRM element-switch preempt case
 	assert(classify(Sentinel).kind == Kind::Invalid);
+	// Equal CSB IDs of different hardware contexts are a PRM4-6 switch: the
+	// donor's wrapping ID counter can alias a live context. Captured 2026-12-19.
+	for (unsigned detail = 0; detail <= 15; ++detail) {
+		const uint64_t raw = (static_cast<uint64_t>(0x78 << 15 | detail) << 32) | 0x78 << 15 | 1;
+		const auto lite = classify(raw);
+		assert(lite.kind == Kind::LiteRestore && !lite.aliased);
+		assert(legacyEntry(lite).flags & 0x8000);
+		const auto same = resolveLiteRestore(lite, true);
+		assert(same.kind == Kind::LiteRestore && !same.aliased && legacyEntry(same).flags == legacyEntry(lite).flags);
+		const auto other = resolveLiteRestore(lite, false);
+		const Kind expected = !detail ? Kind::NewQueueComplete : detail <= 4 ? Kind::NewQueueWait
+			: detail == 5 ? Kind::NewQueuePreempt : Kind::Invalid;
+		assert(other.aliased && other.kind == expected && other.raw == raw);
+		// Same legacy entry as a distinct-ID switch with this detail.
+		const auto distinct = classify((static_cast<uint64_t>(0x79 << 15 | detail) << 32) | 0x78 << 15 | 1);
+		assert(legacyEntry(other).flags == legacyEntry(distinct).flags);
+		assert(!(legacyEntry(other).flags & 0x8000));
+		assert(legacyEntry(other).identity == legacyEntry(lite).identity);
+	}
+	assert(legacyEntry(resolveLiteRestore(classify(0x003C0005003C0001ULL), false)).flags == 0x2);
+	// Non-lite-restore events are unchanged by the context check.
+	for (uint64_t raw : {0x0003800000038000ULL, 0x03FF800000038001ULL, 0x0002800000038001ULL}) {
+		const auto event = classify(raw);
+		const auto resolved = resolveLiteRestore(event, false);
+		assert(resolved.kind == event.kind && !resolved.aliased);
+	}
 	// Payload metadata survives classification, even when a handler ignores it.
 	const auto metadata = classify((0xABCDEF04ULL << 32) | 0xFC015BFCULL);
 	assert(metadata.engineClass == 7 && metadata.engineInstance == 47);

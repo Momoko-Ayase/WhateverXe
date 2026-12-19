@@ -16744,12 +16744,26 @@ bool xelpForceWakeIRQSerialize(void *,void *,OSSerialize *serializer) {
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 bool tglCSB12Enabled {false};
+// Equal-ID new-queue events: lite restores, aliased switches and those whose
+// pending first element is absent (left on the native lite-restore path).
+struct TGLCSBAliasStats { uint64_t liteRestores {}, aliased {}, unverified {}; };
+// First aliased switches: ns, engine|kind<<8|detail<<16|active bank<<24, raw,
+// active item/context/ring index, pending item/context/ring index.
+struct TGLCSBAliasReceipt { uint64_t q[10]; };
+TGLCSBAliasReceipt tglCSBAliasReceipts[16] {};
+uint32_t tglCSBAliasReceiptCount {};
+// Stamp index of a hardware context's ring (context+0xB0, ring+0x38).
+uint64_t tglCSBRingIndex(const uint8_t *context) {
+ auto ring=context ? *reinterpret_cast<const uint8_t *const *>(context+0xB0) : nullptr;
+ return ring ? *reinterpret_cast<const uint32_t *>(ring+0x38) : UINT64_MAX;
+}
 struct TGLCSBEngine {
  void *streamer {};
  TGLCSB::State state;
  bool hardwareReady {false};
  uint64_t consumed {}, retries {}, fallback {}, resets {}, lastRaw {};
  uint32_t modeAtInit {UINT32_MAX};
+ TGLCSBAliasStats alias;
 // Exact donor kIGHwCsDesc has six 0x79-byte records, IDs0..5. The scheduler's
 // `index > 4` exit is AFTER construction, so it also constructs ID5.
 } tglCSBEngines[6];
@@ -16829,6 +16843,23 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
   v[5]=e.fallback;v[6]=e.resets;v[7]=e.lastRaw;v[8]=1;v[9]=e.hardwareReady; // schema
  }
  auto data=OSData::withBytes(values,sizeof(values));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+
+bool tglCSBAliasSerialize(void *,void *,OSSerialize *serializer) {
+ // Schema, receipt count, then per engine: lite restores, aliased, unverified;
+ // then the published receipts. Diagnostic copy, not an atomic snapshot.
+ uint64_t out[2+arrsize(tglCSBEngines)*3+arrsize(tglCSBAliasReceipts)*10] {1};
+ const uint32_t count=__atomic_load_n(&tglCSBAliasReceiptCount,__ATOMIC_ACQUIRE);
+ const size_t kept=count<arrsize(tglCSBAliasReceipts) ? count : arrsize(tglCSBAliasReceipts);
+ out[1]=count;
+ for (unsigned i=0;i<arrsize(tglCSBEngines);++i) {
+  const auto &a=tglCSBEngines[i].alias;
+  out[2+i*3]=a.liteRestores;out[3+i*3]=a.aliased;out[4+i*3]=a.unverified;
+ }
+ memcpy(out+2+arrsize(tglCSBEngines)*3,tglCSBAliasReceipts,kept*sizeof(TGLCSBAliasReceipt));
+ auto data=OSData::withBytes(out,static_cast<unsigned>((2+arrsize(tglCSBEngines)*3+kept*10)*sizeof(uint64_t)));
+ if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 }
@@ -16913,6 +16944,8 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   if (data) {root->setProperty("TGLCSB12Live",data);data->release();}
   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
+  auto alias=OSSerializer::forTarget(nullptr,tglCSBAliasSerialize);
+  if (alias) {root->setProperty("TGLCSBAliasLive",alias);alias->release();}
  }
  tglCSB12Enabled=ok;patcher.clearError();return ok;
 }
@@ -16943,7 +16976,37 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
  auto consume=[&](const TGLCSB::Sample &sample) {
-  const auto event=TGLCSB::classify(sample.raw);const auto entry=TGLCSB::legacyEntry(event);
+  auto event=TGLCSB::classify(sample.raw);
+  if (event.kind==TGLCSB::Kind::LiteRestore) {
+   // Lite restore needs the running element and the new queue's first element
+   // to be one hardware context. Compare the context objects that the native
+   // handler's own isEqualTo (3C35B) compares, not their reusable CSB IDs.
+   const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+   auto bankItem=[&](unsigned bank)->uint8_t * {
+    return bank<=1 ? *reinterpret_cast<uint8_t **>(io.streamer+0x30+bank*16) : nullptr;
+   };
+   auto running=bankItem(active),next=bankItem(1-active);
+   auto runningContext=running ? *reinterpret_cast<uint8_t **>(running) : nullptr;
+   auto nextContext=next ? *reinterpret_cast<uint8_t **>(next) : nullptr;
+   ++engine.alias.liteRestores;
+   if (!runningContext || !nextContext) {
+    // No pending element to compare: keep the existing native path.
+    ++engine.alias.unverified;
+   } else if (runningContext!=nextContext) {
+    event=TGLCSB::resolveLiteRestore(event,false);++engine.alias.aliased;
+    const auto n=__atomic_fetch_add(&tglCSBAliasReceiptCount,1U,__ATOMIC_RELAXED);
+    if (n<arrsize(tglCSBAliasReceipts)) {
+     auto q=tglCSBAliasReceipts[n].q;tglHostClock(q);
+     q[1]=io.engine|(uint64_t(event.kind)<<8)|(uint64_t(event.detail)<<16)|(uint64_t(active)<<24);
+     q[2]=sample.raw;
+     q[3]=reinterpret_cast<uintptr_t>(running);q[4]=reinterpret_cast<uintptr_t>(runningContext);
+     q[5]=tglCSBRingIndex(runningContext);
+     q[6]=reinterpret_cast<uintptr_t>(next);q[7]=reinterpret_cast<uintptr_t>(nextContext);
+     q[8]=tglCSBRingIndex(nextContext);q[9]=1;
+    }
+   }
+  }
+  const auto entry=TGLCSB::legacyEntry(event);
   engine.lastRaw=sample.raw;engine.retries+=sample.retries;
   engine.fallback+=sample.source==TGLCSB::Source::MMIO;
   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;

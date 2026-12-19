@@ -54,10 +54,21 @@ void validate(const TGLCSB::LegacyEntry *entry) {
 void idleToActive(void *,const TGLCSB::LegacyEntry *) {
 	calls.push_back(0);const auto old=active();active()=1-old;slot(old,0)=slot(old,1)=nullptr;
 }
+// 3C283..3C39D: bit4 retires, otherwise the first element is retained. A
+// second element is retained unless its context isEqualTo (3C35B) the new
+// queue's first. Lite restore (0x8000) skips both and drops the old bank.
 void preempted(void *,const TGLCSB::LegacyEntry *entry) {
 	calls.push_back(1);validate(entry);
 	auto first=static_cast<const Item *>(slot(active(),0));
-	if (!(entry->flags&0x8000)) (entry->flags&0x10 ? retired : waited).push_back(first);
+	if (!(entry->flags&0x8000)) {
+		if (!(entry->flags&0x10)) waited.push_back(first);
+		else retired.push_back(first);
+		if (auto second=static_cast<const Item *>(slot(active(),1))) {
+			auto next=static_cast<const Item *>(slot(1-active(),0));
+			assert(next && "native compares the second element with the new queue's first");
+			if (second->context!=next->context) waited.push_back(second);
+		}
+	}
 	const auto old=active();active()=1-old;slot(old,0)=slot(old,1)=nullptr;
 }
 void elementSwitch(void *,const TGLCSB::LegacyEntry *entry) {
@@ -81,6 +92,8 @@ void fresh(uint8_t engine,uint32_t ownerFlags) {
 	memset(streamer,0,sizeof(streamer));memset(owner,0,sizeof(owner));memset(descriptor,0,sizeof(descriptor));
 	memset(hwsp,0,sizeof(hwsp));memset(bar,0,sizeof(bar));memset(contexts,0,sizeof(contexts));
 	calls.clear();retired.clear();waited.clear();tglHost.csbs=0;
+	for (auto &e:tglCSBEngines) e.alias={};
+	tglCSBAliasReceiptCount=0;memset(tglCSBAliasReceipts,0,sizeof(tglCSBAliasReceipts));
 	*reinterpret_cast<uint8_t **>(streamer+0x10)=owner;
 	*reinterpret_cast<uint8_t **>(streamer+0x28)=descriptor;
 	*reinterpret_cast<uint8_t **>(streamer+0x68)=hwsp;
@@ -190,4 +203,69 @@ int main() {
 		assert((calls==Calls{0}) && retired.empty() && waited.empty() && slot(active(),1)==b);
 	}
 	puts("PASS invalid, preempt and unretained wait variants remain rejected");
+
+	// 2026-12-19 16:54 RCS: a new context reused live ID 0x78. The new queue
+	// preempted the running context (detail 5) with another context of the
+	// same ID. Native lite restore dropped the running element (stamp index
+	// 11) without retirement or retention; its waiter never completed.
+	const uint64_t aliasedPreempt=0x003C0005003C0001ULL;
+	alignas(16) static uint8_t rings[2][0x40] {};
+	*reinterpret_cast<uint32_t *>(rings[0]+0x38)=11;*reinterpret_cast<uint32_t *>(rings[1]+0x38)=20;
+	auto ring=[&](unsigned context,unsigned r) {*reinterpret_cast<uint8_t **>(contexts[context]+0xB0)=rings[r];};
+	fresh(0,0);
+	a=item(0,0,0x78);b=item(1,1,0x78);ring(0,0);ring(1,1);
+	pending(a);event(0x03FF8000003C0001ULL);
+	pending(b);event(aliasedPreempt);
+	assert((calls==Calls{0,1}) && retired.empty() && (waited==Items{a}));
+	assert(slot(active(),0)==b && !slot(1-active(),0));
+	assert(tglHost.csb[1].q[18]==0x2); // NewQueue preempt, no 0x8000
+	{
+		const auto &s=tglCSBEngines[0].alias;
+		assert(s.liteRestores==1 && s.aliased==1 && !s.unverified && tglCSBAliasReceiptCount==1);
+		const auto q=tglCSBAliasReceipts[0].q;
+		assert(q[1]==(0|(uint64_t(TGLCSB::Kind::NewQueuePreempt)<<8)|(5ULL<<16)|(uint64_t(1-active())<<24)));
+		assert(q[2]==aliasedPreempt && q[3]==reinterpret_cast<uintptr_t>(a) && q[4]==reinterpret_cast<uintptr_t>(contexts[0]));
+		assert(q[5]==11 && q[6]==reinterpret_cast<uintptr_t>(b) && q[7]==reinterpret_cast<uintptr_t>(contexts[1]) && q[8]==20 && q[9]==1);
+	}
+	puts("PASS 2026-12-19 aliased ID preemption retains the running element");
+
+	// Same aliased switch with a second running element of the first context:
+	// both preempted elements are retained; the new queue becomes active.
+	fresh(0,0);
+	a=item(0,0,0x78);c=item(2,0,0x78);b=item(1,1,0x78);
+	pending(a,c);event(0x03FF8000003C0001ULL);
+	pending(b);event(aliasedPreempt);
+	assert((waited==Items{a,c}) && retired.empty() && slot(active(),0)==b);
+	puts("PASS aliased preemption retains both running elements");
+
+	// Detail 0: the running context completed before the aliased switch.
+	fresh(0,0);
+	a=item(0,0,0x78);b=item(1,1,0x78);
+	pending(a);event(0x03FF8000003C0001ULL);
+	pending(b);event(0x003C0000003C0001ULL);
+	assert((retired==Items{a}) && waited.empty() && slot(active(),0)==b);
+	assert(tglHost.csb[1].q[18]==0x12 && tglCSBEngines[0].alias.aliased==1);
+	puts("PASS aliased completed switch retires the running element");
+
+	// A genuine lite restore keeps the existing path and only counts it.
+	fresh(0,0);
+	a=item(0,0,7);b=item(1,0,7);
+	pending(a);event(0x03FF800000038001ULL);
+	pending(b);event(0x0003800500038001ULL);
+	assert(retired.empty() && waited.empty() && slot(active(),0)==b);
+	assert(tglHost.csb[1].q[18]==0x8002);
+	{
+		const auto &s=tglCSBEngines[0].alias;
+		assert(s.liteRestores==1 && !s.aliased && !s.unverified && !tglCSBAliasReceiptCount);
+	}
+	puts("PASS same-context lite restore keeps native resubmission");
+
+	// No pending element to compare: keep the existing lite-restore handling.
+	fresh(0,0);
+	a=item(0,0,7);
+	pending(a);event(0x03FF800000038001ULL);
+	event(0x0003800500038001ULL);
+	assert(retired.empty() && waited.empty() && tglHost.csb[1].q[18]==0x8002);
+	assert(tglCSBEngines[0].alias.unverified==1 && !tglCSBEngines[0].alias.aliased);
+	puts("PASS lite restore without a pending element stays unverified");
 }

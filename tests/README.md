@@ -446,9 +446,18 @@ without a new queue. Captured RCS ID5/ID7 completions and an engine-2 signal
 semaphore wait must reach native ElementSwitch, retire or retain only the first
 element and keep the second active. A single active element still fails before
 native dispatch; preempt, reserved, polling-wait and unretained-wait variants
-remain rejected without a handler call. Mutants that reject or lite-restore the
-same-context case, drop the second-element guard or dispatch an unretained wait
-must fail. Native handlers are bank models from donor 3C03C/3C1CC/3C5D8/3C854;
+remain rejected without a handler call. A new queue with equal away/to IDs is a
+lite restore only when the running and new first elements are one hardware
+context: the donor's wrapping 11-bit ID counter can give a new context the ID
+of a live one. The captured aliased RCS preemption must reach native Preempted
+without the lite-restore flag, so the running element (and a second element of
+another context) is retained; an aliased detail-0 switch retires it. A genuine
+lite restore, or one with no pending element to compare, keeps the existing
+path. Counters and the first receipts are published as `TGLCSBAliasLive`.
+Mutants that reject or lite-restore the same-context case, drop the
+second-element guard, dispatch an unretained wait, skip the context check,
+keep the lite-restore flag or treat a missing element as aliased must fail.
+Native handlers are bank models from donor 3C03C/3C1CC/3C5D8/3C854;
 donor execution, forcewake, GPU completion and interrupt timing are not tested.
 
 `tgl_reset_poll_native` executes the production installer, naked bridge and
