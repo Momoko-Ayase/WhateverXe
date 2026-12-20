@@ -43,6 +43,8 @@ struct Event {
 	uint8_t detail, waitDetail, engineClass, engineInstance;
 	bool newQueue, semaphoreWaitMode;
 	Kind kind {Kind::Invalid};
+	// Equal CSB identities that belong to different hardware contexts.
+	bool aliased {false};
 };
 
 // Intel TGL PRM vol.8 Context Status table, cases1..10. This classifies the
@@ -89,6 +91,27 @@ inline Event classify(uint64_t raw) {
 	return event;
 }
 
+// PRM7 lite restore resubmits the RUNNING context: hardware compares context
+// addresses, not CSB IDs. The exact donor assigns the 11-bit ID from a wrapping
+// global counter (IGHardwareContext::initWithOptions 7BA8E..7BABA) without
+// checking live contexts, so a new context can reuse a live context's ID. A
+// new queue between two such contexts then reports equal away/to identities.
+// Native Preempted (3C2F0) skips wait-queue retention for the legacy
+// lite-restore flag, so an unfinished preempted element would be dropped.
+// The caller passes whether the active and pending first elements are one
+// context. Otherwise classify a PRM4-6 detail as that switch, matching a
+// distinct-ID event. Reserved details 6..15 keep the existing lite-restore
+// path: no PRM switch defines them, and rejecting them would add a failure.
+inline Event resolveLiteRestore(Event event, bool sameContext) {
+	if (event.kind != Kind::LiteRestore || sameContext || event.detail > 5)
+		return event;
+	event.aliased = true;
+	if (!event.detail) event.kind = Kind::NewQueueComplete;
+	else if (event.detail <= 4) event.kind = Kind::NewQueueWait;
+	else event.kind = Kind::NewQueuePreempt;
+	return event;
+}
+
 struct LegacyEntry { uint32_t flags, identity; };
 
 // Preserve the exact donor entry ABI, but derive every field from ONE snapshot.
@@ -98,7 +121,7 @@ inline LegacyEntry legacyEntry(const Event &event) {
 	const uint32_t lo = static_cast<uint32_t>(event.raw);
 	const uint32_t hi = static_cast<uint32_t>(event.raw >> 32);
 	const bool awayValid = !event.away.idle(), toValid = !event.to.idle();
-	const bool sameSubmission = event.away == event.to;
+	const bool sameSubmission = event.away == event.to && !event.aliased;
 	uint32_t flags = !awayValid && toValid ? 1 : 0;
 	if (event.detail == 5 || (awayValid && event.newQueue)) flags |= 2;
 	if (awayValid && toValid && !sameSubmission && !event.newQueue) flags |= 4;

@@ -446,9 +446,29 @@ without a new queue. Captured RCS ID5/ID7 completions and an engine-2 signal
 semaphore wait must reach native ElementSwitch, retire or retain only the first
 element and keep the second active. A single active element still fails before
 native dispatch; preempt, reserved, polling-wait and unretained-wait variants
-remain rejected without a handler call. Mutants that reject or lite-restore the
-same-context case, drop the second-element guard or dispatch an unretained wait
-must fail. Native handlers are bank models from donor 3C03C/3C1CC/3C5D8/3C854;
+remain rejected without a handler call. A new queue with equal away/to IDs is a
+lite restore only when the running and new first elements are one hardware
+context: the donor's wrapping 11-bit ID counter can give a new context the ID
+of a live one. An aliased detail 0..5 reaches native Preempted as the PRM4-6
+switch, without the lite-restore flag, on every engine because all share that
+handler. The bank model counts each context's in-flight elements (+1 per
+submitted element; -1 for the first element in every handler, and for a
+second element in Preempted outside lite restore and in ActiveToIdle with
+owner+0x1194 bit 7). Native Preempted retires on completion when that count
+was 1, before and independent of the lite-restore flag, which only skips
+wait-queue retention. So the captured aliased RCS preemption retains the running
+element and a second element of another context; an aliased completion retires
+its last in-flight element or retains an unfinished second element, which
+retires with a nonzero queue position after resubmission. A genuine
+lite restore, one with no pending element to compare, and an aliased reserved
+detail 6..15 keep the existing path. Counters and the first receipts are
+published as `TGLCSBAliasLive`; a counted receipt is copied only after its
+ready flag. Mutants that reject or lite-restore the same-context case, drop the
+second-element guard, dispatch an unretained wait, skip the context check, keep
+the lite-restore flag, treat a missing element as aliased, map or reject an
+aliased reserved detail, limit the correction to RCS or publish a receipt
+before ready must fail.
+Native handlers are bank models from donor 3C03C/3C1CC/3C5D8/3C854;
 donor execution, forcewake, GPU completion and interrupt timing are not tested.
 
 `tgl_reset_poll_native` executes the production installer, naked bridge and
