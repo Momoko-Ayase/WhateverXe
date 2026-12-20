@@ -96,17 +96,19 @@ inline Event classify(uint64_t raw) {
 // global counter (IGHardwareContext::initWithOptions 7BA8E..7BABA) without
 // checking live contexts, so a new context can reuse a live context's ID. A
 // new queue between two such contexts then reports equal away/to identities.
+// Native Preempted (3C2F0) skips wait-queue retention for the legacy
+// lite-restore flag, so an unfinished preempted element would be dropped.
 // The caller passes whether the active and pending first elements are one
-// context. Otherwise classify it as the PRM4-6 switch it is, so the native
-// handler retains the preempted element instead of discarding it as resubmitted.
+// context. Otherwise classify a PRM4-6 detail as that switch, matching a
+// distinct-ID event. Reserved details 6..15 keep the existing lite-restore
+// path: no PRM switch defines them, and rejecting them would add a failure.
 inline Event resolveLiteRestore(Event event, bool sameContext) {
-	if (event.kind != Kind::LiteRestore || sameContext)
+	if (event.kind != Kind::LiteRestore || sameContext || event.detail > 5)
 		return event;
 	event.aliased = true;
 	if (!event.detail) event.kind = Kind::NewQueueComplete;
 	else if (event.detail <= 4) event.kind = Kind::NewQueueWait;
-	else if (event.detail == 5) event.kind = Kind::NewQueuePreempt;
-	else event.kind = Kind::Invalid;
+	else event.kind = Kind::NewQueuePreempt;
 	return event;
 }
 

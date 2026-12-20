@@ -16744,14 +16744,21 @@ bool xelpForceWakeIRQSerialize(void *,void *,OSSerialize *serializer) {
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 bool tglCSB12Enabled {false};
-// Equal-ID new-queue events: lite restores, aliased switches and those whose
-// pending first element is absent (left on the native lite-restore path).
-struct TGLCSBAliasStats { uint64_t liteRestores {}, aliased {}, unverified {}; };
+// Equal-ID new-queue events: lite restores, aliased switches, those whose
+// pending first element is absent, and aliased ones with a reserved detail.
+// The last two keep the native lite-restore path.
+struct TGLCSBAliasStats { uint64_t liteRestores {}, aliased {}, unverified {}, reserved {}; };
 // First aliased switches: ns, engine|kind<<8|detail<<16|active bank<<24, raw,
-// active item/context/ring index, pending item/context/ring index.
+// active item/context/ring index, pending item/context/ring index, ready.
+// The writer reserves a slot by count and publishes ready last (release).
 struct TGLCSBAliasReceipt { uint64_t q[10]; };
 TGLCSBAliasReceipt tglCSBAliasReceipts[16] {};
 uint32_t tglCSBAliasReceiptCount {};
+constexpr unsigned tglCSBAliasWords=2+6*4+arrsize(tglCSBAliasReceipts)*10;
+// Schema 2: schema, receipt count, per engine lite restores, aliased,
+// unverified, reserved; then the reserved receipts in order. A receipt still
+// being written is published as zeros (ready 0), never partially. Returns words.
+unsigned tglCSBAliasCopy(uint64_t (&out)[tglCSBAliasWords]);
 // Stamp index of a hardware context's ring (context+0xB0, ring+0x38).
 uint64_t tglCSBRingIndex(const uint8_t *context) {
  auto ring=context ? *reinterpret_cast<const uint8_t *const *>(context+0xB0) : nullptr;
@@ -16826,6 +16833,25 @@ void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  engine.hardwareReady=true;++engine.resets;
 }
 
+unsigned tglCSBAliasCopy(uint64_t (&out)[tglCSBAliasWords]) {
+ static_assert(arrsize(tglCSBEngines)==6,"alias wire layout");
+ memset(out,0,sizeof(out));out[0]=2;
+ const uint32_t count=__atomic_load_n(&tglCSBAliasReceiptCount,__ATOMIC_RELAXED);
+ const unsigned kept=count<arrsize(tglCSBAliasReceipts) ? count : arrsize(tglCSBAliasReceipts);
+ out[1]=count;
+ for (unsigned i=0;i<arrsize(tglCSBEngines);++i) {
+  const auto &a=tglCSBEngines[i].alias;
+  out[2+i*4]=a.liteRestores;out[3+i*4]=a.aliased;out[4+i*4]=a.unverified;out[5+i*4]=a.reserved;
+ }
+ auto receipts=out+2+arrsize(tglCSBEngines)*4;
+ for (unsigned i=0;i<kept;++i) {
+  const auto &r=tglCSBAliasReceipts[i];
+  if (!__atomic_load_n(&r.q[9],__ATOMIC_ACQUIRE)) continue;
+  memcpy(receipts+i*10,r.q,sizeof(r.q));
+ }
+ return 2+arrsize(tglCSBEngines)*4+kept*10;
+}
+
 bool tglCSBModeSerialize(void *,void *,OSSerialize *serializer) {
  uint32_t out[7] {107};
  for (unsigned i=0;i<6;++i) out[i+1]=tglCSBEngines[i].modeAtInit;
@@ -16847,18 +16873,10 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 }
 
 bool tglCSBAliasSerialize(void *,void *,OSSerialize *serializer) {
- // Schema, receipt count, then per engine: lite restores, aliased, unverified;
- // then the published receipts. Diagnostic copy, not an atomic snapshot.
- uint64_t out[2+arrsize(tglCSBEngines)*3+arrsize(tglCSBAliasReceipts)*10] {1};
- const uint32_t count=__atomic_load_n(&tglCSBAliasReceiptCount,__ATOMIC_ACQUIRE);
- const size_t kept=count<arrsize(tglCSBAliasReceipts) ? count : arrsize(tglCSBAliasReceipts);
- out[1]=count;
- for (unsigned i=0;i<arrsize(tglCSBEngines);++i) {
-  const auto &a=tglCSBEngines[i].alias;
-  out[2+i*3]=a.liteRestores;out[3+i*3]=a.aliased;out[4+i*3]=a.unverified;
- }
- memcpy(out+2+arrsize(tglCSBEngines)*3,tglCSBAliasReceipts,kept*sizeof(TGLCSBAliasReceipt));
- auto data=OSData::withBytes(out,static_cast<unsigned>((2+arrsize(tglCSBEngines)*3+kept*10)*sizeof(uint64_t)));
+ // Diagnostic copy, not an atomic snapshot across counters.
+ uint64_t out[tglCSBAliasWords];
+ const unsigned words=tglCSBAliasCopy(out);
+ auto data=OSData::withBytes(out,words*static_cast<unsigned>(sizeof(uint64_t)));
  if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
@@ -16993,16 +17011,25 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
     // No pending element to compare: keep the existing native path.
     ++engine.alias.unverified;
    } else if (runningContext!=nextContext) {
-    event=TGLCSB::resolveLiteRestore(event,false);++engine.alias.aliased;
-    const auto n=__atomic_fetch_add(&tglCSBAliasReceiptCount,1U,__ATOMIC_RELAXED);
-    if (n<arrsize(tglCSBAliasReceipts)) {
-     auto q=tglCSBAliasReceipts[n].q;tglHostClock(q);
-     q[1]=io.engine|(uint64_t(event.kind)<<8)|(uint64_t(event.detail)<<16)|(uint64_t(active)<<24);
-     q[2]=sample.raw;
-     q[3]=reinterpret_cast<uintptr_t>(running);q[4]=reinterpret_cast<uintptr_t>(runningContext);
-     q[5]=tglCSBRingIndex(runningContext);
-     q[6]=reinterpret_cast<uintptr_t>(next);q[7]=reinterpret_cast<uintptr_t>(nextContext);
-     q[8]=tglCSBRingIndex(nextContext);q[9]=1;
+    // Every engine shares this streamer, intake and native Preempted handler,
+    // so the context check applies to all of them, not only RCS.
+    event=TGLCSB::resolveLiteRestore(event,false);
+    if (!event.aliased) {
+     // Reserved detail: no PRM switch to map to; keep the existing path.
+     ++engine.alias.reserved;
+    } else {
+     ++engine.alias.aliased;
+     const auto n=__atomic_fetch_add(&tglCSBAliasReceiptCount,1U,__ATOMIC_RELAXED);
+     if (n<arrsize(tglCSBAliasReceipts)) {
+      auto q=tglCSBAliasReceipts[n].q;tglHostClock(q);
+      q[1]=io.engine|(uint64_t(event.kind)<<8)|(uint64_t(event.detail)<<16)|(uint64_t(active)<<24);
+      q[2]=sample.raw;
+      q[3]=reinterpret_cast<uintptr_t>(running);q[4]=reinterpret_cast<uintptr_t>(runningContext);
+      q[5]=tglCSBRingIndex(runningContext);
+      q[6]=reinterpret_cast<uintptr_t>(next);q[7]=reinterpret_cast<uintptr_t>(nextContext);
+      q[8]=tglCSBRingIndex(nextContext);
+      __atomic_store_n(&q[9],1ULL,__ATOMIC_RELEASE);
+     }
     }
    }
   }

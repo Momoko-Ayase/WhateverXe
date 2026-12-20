@@ -133,8 +133,14 @@ static void eventTests() {
 		const auto same = resolveLiteRestore(lite, true);
 		assert(same.kind == Kind::LiteRestore && !same.aliased && legacyEntry(same).flags == legacyEntry(lite).flags);
 		const auto other = resolveLiteRestore(lite, false);
+		if (detail > 5) {
+			// Reserved details have no PRM switch: keep the existing lite-restore entry.
+			assert(!other.aliased && other.kind == Kind::LiteRestore);
+			assert(legacyEntry(other).flags == legacyEntry(lite).flags);
+			continue;
+		}
 		const Kind expected = !detail ? Kind::NewQueueComplete : detail <= 4 ? Kind::NewQueueWait
-			: detail == 5 ? Kind::NewQueuePreempt : Kind::Invalid;
+			: Kind::NewQueuePreempt;
 		assert(other.aliased && other.kind == expected && other.raw == raw);
 		// Same legacy entry as a distinct-ID switch with this detail.
 		const auto distinct = classify((static_cast<uint64_t>(0x79 << 15 | detail) << 32) | 0x78 << 15 | 1);

@@ -43,6 +43,10 @@ semaphore = ' return false; // Native dependency retention is disabled; do not l
 aliased = '} else if (runningContext!=nextContext) {'
 unverified = '   if (!runningContext || !nextContext) {'
 aliased_entry = 'const bool sameSubmission = event.away == event.to && !event.aliased;'
+reserved = '\tif (event.kind != Kind::LiteRestore || sameContext || event.detail > 5)\n'
+ready = '      __atomic_store_n(&q[9],1ULL,__ATOMIC_RELEASE);'
+ready_check = '  if (!__atomic_load_n(&r.q[9],__ATOMIC_ACQUIRE)) continue;'
+engine_scope = '   } else if (runningContext!=nextContext) {'
 mutations = {
     # The pre-fix classifier left same-context element switches invalid.
     'same_context_invalid': ('header', same_context,
@@ -58,6 +62,14 @@ mutations = {
     'aliased_keeps_lite_flag': ('header', aliased_entry, 'const bool sameSubmission = event.away == event.to;'),
     # A missing pending element is not evidence of aliasing.
     'unverified_as_aliased': ('source', unverified, '   if (false) {'),
+    # Review P1: reserved details must not become new Invalid fatals.
+    'aliased_reserved_invalid': ('header', reserved,
+        '\tif (event.kind != Kind::LiteRestore || sameContext)\n'),
+    # Review P2: the shared handler is corrected on every engine.
+    'aliased_rcs_only': ('source', engine_scope, '   } else if (io.engine==0 && runningContext!=nextContext) {'),
+    # Review S2: a counted receipt is unpublished until its ready flag.
+    'receipt_without_ready': ('source', ready_check, '  if (false) continue;'),
+    'receipt_ready_dropped': ('source', ready, ''),
 }
 with tempfile.TemporaryDirectory(prefix='wex-tgl-csb-intake-') as directory:
     out = Path(directory)
