@@ -1,6 +1,6 @@
 # このフォークでの変更点
 
-[English](FORK.md)
+[English](FORK.md) | 日本語 | [简体中文](FORK_zh.md)
 
 このリポジトリは[b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe)のフォークです。上流のリリースに追従しつつ、上流に含まれていない修正を加えています。セットアップや対応範囲など、それ以外の内容は上流の[README](README_ja.md)と[CHANGELOG](CHANGELOG.md)に従います。
 
@@ -24,6 +24,7 @@ Raptor Lake-PのHiDPI内蔵画面で確認済みです。
 必須のブート引数`-disablegfxfirmware`を使用している、対応するすべてのGPUが対象です。このときWhateverXeがGPUの処理を自らスケジュールします。
 
 - GPUが同じアプリケーションコンテキストの2つの処理を切り替えたときに、カーネルパニックが発生する問題を修正しました。Raptor Lake-Pで確認済みです。
+- 2つのアプリケーションのGPUコンテキストが偶然同じ内部番号を使用したときに、GPUの処理が完了しなくなることがある問題を修正しました。影響を受けたアプリケーションはGPUの完了を待ったまま停止し、最終的にWindowServerが応答しなくなってシステムが再起動していました。Raptor Lake-Pで確認済みです。
 
 ## 既知の問題
 

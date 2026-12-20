@@ -1,6 +1,6 @@
 # Changes in this fork
 
-[日本語](FORK_ja.md)
+English | [日本語](FORK_ja.md) | [简体中文](FORK_zh.md)
 
 This repository is a fork of [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe). It tracks upstream releases and carries fixes that are not part of upstream. Everything else, including setup and compatibility, follows the upstream [README](README.md) and [CHANGELOG](CHANGELOG.md).
 
@@ -24,6 +24,7 @@ Tested on Raptor Lake-P with a HiDPI internal display.
 Applies to all supported GPUs with the required `-disablegfxfirmware` boot argument, under which WhateverXe schedules GPU work itself.
 
 - Fix a kernel panic when the GPU switched between two pieces of work from the same application context. Tested on Raptor Lake-P.
+- Fix GPU work that could never complete when the GPU contexts of two applications happened to share the same internal number. The affected application froze while waiting for the GPU, and WindowServer eventually stopped responding and the system restarted. Tested on Raptor Lake-P.
 
 ## Known issues
 
