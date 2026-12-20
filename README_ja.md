@@ -2,6 +2,9 @@
 
 [English](README.md)
 
+> [!NOTE]
+> これは[b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe)に修正を加えたフォークです。相違点と利用方法は[このフォークでの変更点](FORK_ja.md)を参照してください。以下のREADMEは上流の内容です。
+
 WhateverXeは、WhateverGreenを基に開発した、一部のIntel Xe-LP内蔵GPU向けにAppleのグラフィックスドライバーを適応させるLiluプラグインです。
 [WhateverXe](https://github.com/b00t0x/WhateverXe/releases)と[WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases)は両方とも最新版を使用してください。変更点は[CHANGELOG](CHANGELOG.md)を参照してください。
 

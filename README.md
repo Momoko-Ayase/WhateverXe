@@ -2,6 +2,9 @@
 
 [日本語](README_ja.md)
 
+> [!NOTE]
+> This is a fork of [b00t0x/WhateverXe](https://github.com/b00t0x/WhateverXe) with additional fixes. See [Changes in this fork](FORK.md) for what differs and how to use it. The rest of this README is upstream's.
+
 WhateverXe is a Lilu plugin, derived from WhateverGreen, that adapts Apple graphics drivers for selected Intel Xe-LP integrated GPUs.
 Use the latest releases of [WhateverXe](https://github.com/b00t0x/WhateverXe/releases) and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together. See [CHANGELOG](CHANGELOG.md) for release notes.
 
