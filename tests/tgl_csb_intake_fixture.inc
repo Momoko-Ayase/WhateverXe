@@ -55,24 +55,30 @@ void validate(const TGLCSB::LegacyEntry *entry) {
 void idleToActive(void *,const TGLCSB::LegacyEntry *) {
 	calls.push_back(0);const auto old=active();active()=1-old;slot(old,0)=slot(old,1)=nullptr;
 }
-// Per-context in-flight element count (context+0x62, +1 per submitted element
-// at 3BA1A) and, for the model, that context's queue retired cursor.
+// Per-context in-flight element count (context+0x62): +1 per submitted element
+// (prepareExecListAndSubmit 3BA1A), -1 by the handlers below. Wait-queue
+// retention (moveItemToWaitQueue 3C48C) raises +0x64 instead, never +0x62.
+// cursor() models the context queue's retired position (queue+0x4000).
 uint16_t &inFlight(const Item *i) {return *reinterpret_cast<uint16_t *>(i->context+0x62);}
 uint64_t &cursor(const Item *i) {return *reinterpret_cast<uint64_t *>(i->context+0xC0);}
+void retire(const Item *i) {cursor(i)=i->stamp;retired.push_back(i);}
+bool nativeWaitQueue() {return !(*reinterpret_cast<uint32_t *>(owner+0x1190)&0x18000);}
 // 3C275..3C2AD: decrement the first element's context count; with completion
 // (bit4) and an old count of 1, retire the queue up to item+0x10. This is
-// before and independent of 0x8000. 3C2F0: lite restore (0x8000) then skips
-// wait-queue retention (3C30F, 3C398) and drops the old bank. Otherwise an
-// unfinished first element, and a second element whose context is not
-// isEqualTo (3C35B) the new queue's first, are retained.
+// before and independent of 0x8000. 3C2F0: lite restore (0x8000) skips the
+// rest. Otherwise an unfinished first element is retained (3C30F); a second
+// element's context count is decremented (3C325..3C331) and the element is
+// retained unless its context isEqualTo (3C35B) the new queue's first (3C398).
+// 3C39D: the old bank is dropped.
 void preempted(void *,const TGLCSB::LegacyEntry *entry) {
 	calls.push_back(1);validate(entry);
 	auto first=static_cast<const Item *>(slot(active(),0));
 	const auto count=inFlight(first)--;
-	if (entry->flags&0x10 && count==1) {cursor(first)=first->stamp;retired.push_back(first);}
+	if (entry->flags&0x10 && count==1) retire(first);
 	if (!(entry->flags&0x8000)) {
 		if (!(entry->flags&0x10)) waited.push_back(first);
 		if (auto second=static_cast<const Item *>(slot(active(),1))) {
+			--inFlight(second);
 			auto next=static_cast<const Item *>(slot(1-active(),0));
 			assert(next && "native compares the second element with the new queue's first");
 			if (second->context!=next->context) waited.push_back(second);
@@ -80,20 +86,35 @@ void preempted(void *,const TGLCSB::LegacyEntry *entry) {
 	}
 	const auto old=active();active()=1-old;slot(old,0)=slot(old,1)=nullptr;
 }
+// 3C77E: a wait (bit7) is retained when native wait queues are enabled;
+// 3C7BA: otherwise the first element retires; 3C7F8: its count is decremented.
 void elementSwitch(void *,const TGLCSB::LegacyEntry *entry) {
 	calls.push_back(2);validate(entry);
 	auto first=static_cast<const Item *>(slot(active(),0));
-	--inFlight(first); // 3C7F8
 	auto second=slot(active(),1);
 	assert(second && "native ElementSwitch dereferences the second item at 3C612");
-	(entry->flags&0x80 ? waited : retired).push_back(first);
+	if (!(entry->flags&0x80)) retire(first);
+	else if (nativeWaitQueue()) waited.push_back(first);
+	--inFlight(first);
 	slot(active(),0)=second;slot(active(),1)=nullptr;
 }
+// 3C930: a wait (bit7) is retained when native wait queues are enabled.
+// 3C969: only with owner+0x1194 bit7, a second element's count is decremented
+// and it is retained unless isEqualTo the pending first; otherwise it is
+// dropped with the bank. 3C9F5: completion retires the first; 3CA33: its
+// count is decremented; 3CA5F: the bank is cleared.
 void activeToIdle(void *,const TGLCSB::LegacyEntry *entry) {
 	calls.push_back(3);validate(entry);
-	--inFlight(static_cast<const Item *>(slot(active(),0))); // 3CA33
-	(entry->flags&0x80 ? waited : retired).push_back(static_cast<const Item *>(slot(active(),0)));
-	if (auto second=slot(active(),1)) waited.push_back(static_cast<const Item *>(second));
+	auto first=static_cast<const Item *>(slot(active(),0));
+	if (entry->flags&0x80 && nativeWaitQueue()) waited.push_back(first);
+	auto second=static_cast<const Item *>(slot(active(),1));
+	if (owner[0x1194]&0x80 && second) {
+		--inFlight(second);
+		auto next=static_cast<const Item *>(slot(1-active(),0));
+		if (!next || next->context!=second->context) waited.push_back(second);
+	}
+	if (!(entry->flags&0x80)) retire(first);
+	--inFlight(first);
 	slot(active(),0)=slot(active(),1)=nullptr;
 }
 unsigned wakes;
@@ -120,7 +141,8 @@ void fresh(uint8_t engine,uint32_t ownerFlags) {
 }
 Item *item(unsigned index,unsigned context,uint32_t id) {
 	*reinterpret_cast<uint32_t *>(contexts[context]+0x7C)=id;
-	items[index]={contexts[context],0,index};return &items[index];
+	// Nonzero queue positions, so a retirement visibly moves the cursor.
+	items[index]={contexts[context],0,0x100+index};return &items[index];
 }
 // prepareExecListAndSubmit 3BA1A: each submitted element raises its context count.
 void pending(Item *first,Item *second=nullptr) {
@@ -266,14 +288,33 @@ int main() {
 
 	// Detail 0 with a second running element of the same context (count 2):
 	// native does not retire, and the unfinished second element is retained.
+	// Both old elements leave the bank, so the context count drops to 0.
 	// The lite-restore flag skipped that retention and dropped it.
 	fresh(0,0);
 	a=item(0,0,0x78);c=item(2,0,0x78);b=item(1,1,0x78);
 	pending(a,c);event(0x03FF8000003C0001ULL);
 	pending(b);event(0x003C0000003C0001ULL);
-	assert(retired.empty() && (waited==Items{c}) && !cursor(a) && inFlight(a)==1);
+	assert(retired.empty() && (waited==Items{c}) && !cursor(a) && !inFlight(a));
 	assert(tglHost.csb[1].q[18]==0x12);
 	puts("PASS aliased completed switch retains the second running element");
+
+	// The retained element is resubmitted and completes through further
+	// aliased switches: each completion is the context's last in-flight
+	// element and moves its queue cursor (review counterexample).
+	fresh(0,0);
+	a=item(0,0,7);c=item(2,0,7);b=item(1,1,7);d=item(3,2,7);
+	pending(a,c);event(0x03FF800000038001ULL);
+	pending(b);event(0x0003800000038001ULL);
+	assert((waited==Items{c}) && retired.empty() && !inFlight(a) && inFlight(b)==1);
+	pending(c);
+	assert(inFlight(c)==1);
+	event(0x0003800000038001ULL);
+	assert((retired==Items{b}) && cursor(b)==b->stamp && !inFlight(b) && slot(active(),0)==c);
+	pending(d);event(0x0003800000038001ULL);
+	assert((retired==Items{b,c}) && cursor(c)==c->stamp && c->stamp==0x102 && !inFlight(c));
+	assert(slot(active(),0)==d && inFlight(d)==1 && tglCSBEngines[0].alias.aliased==3);
+	for (unsigned i=1;i<=3;++i) assert(tglHost.csb[i].q[18]==0x12);
+	puts("PASS resubmitted retained element retires through aliased switches");
 
 	// Retirement precedes the lite-restore test (3C283..3C2F0) and depends on
 	// the context count. A genuine completed lite restore resubmits the
@@ -292,6 +333,19 @@ int main() {
 	assert(tglHost.csb[1].q[18]==0x8012 && (retired==Items{a}) && waited.empty() && cursor(a)==a->stamp);
 	assert(tglCSBEngines[0].alias.unverified==1 && !tglCSBEngines[0].alias.aliased);
 	puts("PASS completed lite restore retires only the last in-flight element");
+
+	// ActiveToIdle with a second element: native accounts for it only when
+	// owner+0x1194 bit7 is set (3C96D); otherwise the bank drops it uncounted.
+	for (const bool second:{false,true}) {
+		fresh(0,0);owner[0x1194]=second ? 0x80 : 0;
+		a=item(0,0,7);c=item(2,0,7);
+		pending(a,c);event(0x03FF800000038001ULL);
+		event(0x0003800003FF8000ULL);
+		assert((calls==Calls{0,3}) && (retired==Items{a}) && cursor(a)==a->stamp);
+		assert(second ? (waited==Items{c}) && !inFlight(a) : waited.empty() && inFlight(a)==1);
+		assert(!slot(active(),0) && !slot(active(),1));
+	}
+	puts("PASS ActiveToIdle accounts for a second element only with owner bit");
 
 	// Every engine shares the streamer and native Preempted handler: an
 	// aliased switch on another engine is corrected in the same way.
